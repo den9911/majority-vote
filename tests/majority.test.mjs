@@ -62,8 +62,9 @@ test('lost acknowledgement can be retried after restart without a second answer;
 });
 
 test('legacy index map is frozen, unknown rows preserved, stable conflicts authoritative, migration once only',async t=>{
-  const dir=await mkdtemp(join(tmpdir(),'majority-legacy-'));t.after(()=>rm(dir,{recursive:true,force:true}));
-  const path=join(dir,'test.sqlite');let db=openStore(path);t.after(()=>db.close());
+  const dir=await mkdtemp(join(tmpdir(),'majority-legacy-'));
+  const path=join(dir,'test.sqlite');let db=openStore(path);
+  t.after(async()=>{try{db.close();}finally{await rm(dir,{recursive:true,force:true});}});
   const insert=db.prepare('INSERT INTO votes VALUES(?,?,?,?,?)');
   for(const [target,choice] of [['0','1'],['29','0'],['999','1'],['01','0'],['2','bad']])insert.run('majority',target,'alice',choice,123);
   const before=db.prepare('SELECT * FROM votes ORDER BY target').all();
@@ -81,8 +82,10 @@ test('legacy index map is frozen, unknown rows preserved, stable conflicts autho
 });
 
 test('a write failure rolls back the whole legacy copy and can recover without deleting original rows',async t=>{
-  const dir=await mkdtemp(join(tmpdir(),'majority-rollback-'));t.after(()=>rm(dir,{recursive:true,force:true}));
-  const db=openStore(join(dir,'test.sqlite'));t.after(()=>db.close());prepareMajority(db,questions);
+  const dir=await mkdtemp(join(tmpdir(),'majority-rollback-'));
+  const db=openStore(join(dir,'test.sqlite'));
+  t.after(async()=>{try{db.close();}finally{await rm(dir,{recursive:true,force:true});}});
+  prepareMajority(db,questions);
   db.exec('DELETE FROM majority_migrations');
   const insert=db.prepare('INSERT INTO votes VALUES(?,?,?,?,?)');insert.run('majority','0','a','1',1);insert.run('majority','1','a','0',1);
   db.exec(`CREATE TRIGGER fail_migration BEFORE INSERT ON majority_answers WHEN NEW.question_id='${legacyIds[1]}' BEGIN SELECT RAISE(ABORT,'private migration failure'); END;`);
