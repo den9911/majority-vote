@@ -1,0 +1,82 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {once} from 'node:events';
+import {chromium} from 'playwright';
+import {createApp} from '../server/index.mjs';
+import {questions} from '../server/majority-catalog.mjs';
+
+async function fixture(t){
+  const dir=await mkdtemp(join(tmpdir(),'majority-browser-'));
+  const app=await createApp({dataDir:dir,appId:'majority',disableRateLimit:true});
+  app.server.listen(0,'127.0.0.1');await once(app.server,'listening');
+  t.after(async()=>{await new Promise(resolve=>app.server.close(resolve));await rm(dir,{recursive:true,force:true});});
+  const browser=await chromium.launch();
+  t.after(()=>browser.close());
+  const url='http://127.0.0.1:'+app.server.address().port+'/majority/?q='+questions[0].id;
+  return {app,browser,url};
+}
+async function assertEmpty(page,label){
+  await page.locator('.question-box .pill').waitFor();
+  assert.equal(await page.locator('.question-box .pill').textContent(),label);
+  assert.equal(await page.locator('.result-line').count(),0);
+  assert.equal(await page.locator('.choice').count(),2);
+}
+test('real empty sample, confirmed first answer and positive tie in both languages', {timeout:60000},async t=>{
+  const {app,browser,url}=await fixture(t);
+  const a=await browser.newContext({locale:'en-US',viewport:{width:320,height:800},reducedMotion:'reduce',colorScheme:'light'});
+  const p=await a.newPage();
+  const errors=[];p.on('pageerror',error=>errors.push(error.message));
+  await p.goto(url);await assertEmpty(p,'No answers yet.');
+  for(const [theme,actual] of [['dark','dark'],['light','light'],['system','light']]){
+    const button=p.locator('[data-preference="theme"][data-value="'+theme+'"]');
+    await button.focus();await button.press('Enter');
+    assert.equal(await button.getAttribute('aria-pressed'),'true');
+    assert.equal(await p.locator('html').getAttribute('data-theme'),actual);
+    assert.equal(await p.evaluate(()=>getComputedStyle(document.documentElement).scrollbarWidth),'thin');
+    assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),'horizontal overflow');
+    await assertEmpty(p,'No answers yet.');
+  }
+  await p.locator('[data-preference="language"][data-value="ru"]').click();
+  await p.waitForFunction(()=>document.documentElement.lang==='ru'&&document.querySelector('.question-box .pill')?.textContent==='Пока нет ответов.');
+  await assertEmpty(p,'Пока нет ответов.');
+  const choice=p.locator('.choice[data-index="1"]');await choice.focus();await choice.press('Enter');
+  await p.locator('.result-line').first().waitFor();
+  assert.deepEqual(await p.locator('.result-line strong').allTextContents(),['0%','100%']);
+  assert.match(await p.locator('.question-box .note').textContent(),/Ты на стороне большинства/);
+  const b=await browser.newContext({locale:'en-US'});
+  const other=await b.newPage();await other.goto(url);
+  await other.locator('.choice[data-index="0"]').click();
+  await other.locator('.result-line').first().waitFor();
+  assert.deepEqual(await other.locator('.result-line strong').allTextContents(),['50%','50%']);
+  assert.match(await other.locator('.question-box .note').textContent(),/It is a tie for now/);
+  await p.reload();await p.locator('.result-line').first().waitFor();
+  assert.deepEqual(await p.locator('.result-line strong').allTextContents(),['50%','50%']);
+  assert.match(await p.locator('.question-box .note').textContent(),/Пока ничья/);
+  assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM majority_answers').get().n,2);
+  assert.deepEqual(errors,[]);
+  await a.close();await b.close();
+});
+
+test('impossible answered zero tally does not render invented results', {timeout:30000},async t=>{
+  const {app,browser,url}=await fixture(t);
+  const context=await browser.newContext({locale:'en-US'});
+  const page=await context.newPage();
+  await page.route('**/api/majority',async route=>{
+    const response=await route.fetch();
+    const data=await response.json();
+    data.questions[0].choice='1';
+    await route.fulfill({response,json:data});
+  });
+  await page.goto(url);
+  await page.locator('#reload').waitFor();
+  assert.equal(await page.locator('.result-line').count(),0);
+  assert.equal(await page.locator('.choice').count(),0);
+  assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM majority_answers').get().n,0);
+  await page.unroute('**/api/majority');
+  await page.locator('#reload').click();
+  await assertEmpty(page,'No answers yet.');
+  await context.close();
+});
