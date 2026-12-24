@@ -124,3 +124,43 @@ test('stable links and bounded versioned forecasts never depend on display indic
   assert.equal(Object.keys(clean).length,200);assert.equal(clean['q-0'],undefined);assert.ok(clean['q-204']);
   assert.equal(Object.keys(savePrediction(clean,'new-id',1,1,1000)).length,200);
 });
+
+test('empty samples stay empty, first answers and a positive tie are distinct across restart',async t=>{
+  const h=await setup(t);await h.start();
+  const q=questions[0],input={id:q.id,revision:q.revision,choice:1};
+  for(let i=0;i<3;i++){
+    const state=await h.request();assert.equal(state.status,200);
+    assert.deepEqual(state.body.questions[0].counts,[0,0]);assert.equal(state.body.questions[0].choice,null);
+  }
+  assert.equal((await h.request({...input,choice:2})).status,400);
+  assert.deepEqual((await h.request()).body.questions[0].counts,[0,0]);
+  assert.equal((await h.request(input)).status,200);
+  assert.deepEqual((await h.request()).body.questions[0].counts,[0,1]);
+  assert.equal((await h.request(input)).body.duplicate,true);
+  h.db.prepare('INSERT INTO majority_answers VALUES(?,?,?,?,?)').run(q.id,'another-voter',0,q.revision,123);
+  await h.start();
+  const state=(await h.request()).body.questions[0];
+  assert.deepEqual(state.counts,[1,1]);assert.equal(state.choice,'1');
+  assert.equal(h.db.prepare('SELECT COUNT(*) n FROM majority_answers').get().n,2);
+});
+
+test('invalid historical choice is not silently discarded as an empty sample',async t=>{
+  const h=await setup(t);await h.start();
+  const q=questions[0];
+  h.db.exec('PRAGMA ignore_check_constraints=ON');
+  try{h.db.prepare('INSERT INTO majority_answers VALUES(?,?,?,?,?)').run(q.id,'damaged-voter',2,q.revision,123);}
+  finally{h.db.exec('PRAGMA ignore_check_constraints=OFF');}
+  const before=h.db.prepare('SELECT * FROM majority_answers').all();
+  const failed=await h.request();
+  assert.equal(failed.status,500);
+  assert.doesNotMatch(JSON.stringify(failed.body),/damaged-voter|Invalid stored majority tally/);
+  assert.deepEqual(h.db.prepare('SELECT * FROM majority_answers').all(),before);
+  await h.start();
+  assert.equal((await h.request()).status,500);
+  assert.deepEqual(h.db.prepare('SELECT * FROM majority_answers').all(),before);
+  // An operator repairs the isolated fixture; the application itself never rewrites it.
+  h.db.prepare('DELETE FROM majority_answers WHERE voter=?').run('damaged-voter');
+  assert.deepEqual((await h.request()).body.questions[0].counts,[0,0]);
+  assert.equal((await h.request({id:q.id,revision:q.revision,choice:0})).status,200);
+  assert.deepEqual((await h.request()).body.questions[0].counts,[1,0]);
+});

@@ -63,10 +63,18 @@ export function prepareMajority(db,catalog){
   return {
     read(voter){
       const counts=new Map(ids.map(id=>[id,[0,0]]));
-      for(const row of totals.all(...ids))if(row.choice===0||row.choice===1)counts.get(row.question_id)[row.choice]=row.n;
+      for(const row of totals.iterate(...ids)){
+        if((row.choice!==0&&row.choice!==1)||!Number.isSafeInteger(row.n)||row.n<1)
+          throw new Error('Invalid stored majority tally');
+        counts.get(row.question_id)[row.choice]=row.n;
+      }
       const answers=new Map(own.all(voter,...ids).map(row=>[row.question_id,row]));
       return {legacyIds,unassignedLegacy:unassigned.get(voter).n,questions:catalog.map(q=>{
         const answer=answers.get(q.id);
+        const tally=counts.get(q.id);
+        if(!Number.isSafeInteger(tally[0]+tally[1])||
+          (answer&&((answer.choice!==0&&answer.choice!==1)||tally[answer.choice]<1)))
+          throw new Error('Invalid stored majority tally');
         if(answer&&(!answer.question||!answer.en_question))throw new Error('Saved answer wording is unavailable');
         return {...q,counts:counts.get(q.id),choice:answer?String(answer.choice):null,answerRevision:answer?.revision??null,
           ...(answer&&answer.revision!==q.revision?{answerSnapshot:{id:q.id,revision:answer.revision,question:answer.question,options:q.options,en:{question:answer.en_question,options:q.en.options}}}:{})};
