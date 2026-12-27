@@ -167,3 +167,24 @@ test('invalid historical choice is not silently discarded as an empty sample',as
   assert.equal((await h.request({id:q.id,revision:q.revision,choice:0})).status,200);
   assert.deepEqual((await h.request()).body.questions[0].counts,[1,0]);
 });
+
+test('concurrent first answers acknowledge only a stored answer, and ignored inserts are retryable',async t=>{
+  const h=await setup(t);await h.start();await h.request();
+  const q=questions[0],input={id:q.id,revision:q.revision,choice:0};
+  h.db.exec("CREATE TRIGGER ignore_first_answer BEFORE INSERT ON majority_answers BEGIN SELECT RAISE(IGNORE); END;");
+  assert.equal((await h.request(input)).status,500);
+  assert.equal(h.db.prepare('SELECT COUNT(*) n FROM majority_answers').get().n,0);
+  h.db.exec('DROP TRIGGER ignore_first_answer');
+  const results=await Promise.all([h.request(input),h.request({...input,choice:1})]);
+  assert.deepEqual(results.map(r=>r.status).sort(),[200,409]);
+  assert.equal(results.find(r=>r.status===200).body.duplicate,false);
+  const stored=h.db.prepare('SELECT choice,revision FROM majority_answers WHERE question_id=?').all(q.id);
+  assert.equal(stored.length,1);assert.equal(stored[0].revision,q.revision);
+  const winner=stored[0].choice;
+  assert.equal(results[winner].status,200);
+  assert.equal((await h.request({...input,choice:winner})).body.duplicate,true);
+  await h.start();
+  const view=(await h.request()).body.questions.find(item=>item.id===q.id);
+  assert.equal(view.choice,String(winner));assert.deepEqual(view.counts,winner===0?[1,0]:[0,1]);
+  assert.equal(h.db.prepare('SELECT COUNT(*) n FROM majority_answers').get().n,1);
+});
