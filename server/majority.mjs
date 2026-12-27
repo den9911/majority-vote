@@ -92,7 +92,8 @@ export function prepareMajority(db,catalog){
           if(old.choice!==input.choice)fail(409,'Ваш голос уже учтён.','already_answered');
           return {ok:true,id:q.id,duplicate:true,answerRevision:old.revision};
         }
-        db.prepare('INSERT INTO majority_answers VALUES(?,?,?,?,?)').run(q.id,voter,input.choice,q.revision,Date.now());
+        const {changes}=db.prepare('INSERT INTO majority_answers VALUES(?,?,?,?,?)').run(q.id,voter,input.choice,q.revision,Date.now());
+        if(changes!==1)throw new Error('Incomplete majority answer');
         return {ok:true,id:q.id,duplicate:false,answerRevision:q.revision};
       });
     }
