@@ -18,7 +18,7 @@ async function fixture(t){
   return {dataDir,get app(){return app;},async start(){if(app)await close(app);app=await createApp({dataDir,appId:'majority',disableRateLimit:true});base=await listen(app);},async request(input){
     const res=await fetch(base+'/api/majority',{signal:AbortSignal.timeout(deadline),method:input===undefined?'GET':'POST',headers:{...(cookie?{Cookie:cookie}:{}),...(input===undefined?{}:{'Content-Type':'application/json'})},...(input===undefined?{}:{body:JSON.stringify(input)})});
     if(res.headers.get('set-cookie'))cookie=res.headers.get('set-cookie').split(';')[0];return {status:res.status,body:await res.json()};
-  },get port(){return app.server.address().port;}};
+  },get port(){return app.server.address().port;},get cookie(){return cookie;}};
 }
 const answer={id:questions[0].id,revision:1,choice:1};
 
@@ -43,11 +43,11 @@ for(const [mode,expectedCode,expectedCount] of [['before',92,0],['after',91,1]])
   assert.equal(h.app.db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
 });
 
-async function abortPartial(port,body){
+async function abortPartial(port,body,cookie=''){
   const socket=createConnection({port,host:'127.0.0.1'});socket.on('error',()=>{});
   await once(socket,'connect');const ended=once(socket,'close');
   // Advertise a larger body, then disconnect: JSON was never complete and must never execute.
-  await new Promise((resolve,reject)=>socket.write(`POST /api/majority HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n${body}`,error=>error?reject(error):resolve()));
+  await new Promise((resolve,reject)=>socket.write(`POST /api/majority HTTP/1.1\r\nHost: localhost\r\n${cookie?`Cookie: ${cookie}\r\n`:''}Content-Type: application/json\r\nContent-Length: 1000\r\n\r\n${body}`,error=>error?reject(error):resolve()));
   socket.destroy();await ended;
 }
 
@@ -74,5 +74,29 @@ test('write rejection rolls back, warnings are bounded and private SQL never rea
   h.app.db.exec('DROP TRIGGER fail_vote');assert.equal((await h.request(answer)).status,200);
   await h.start();const persisted=(await h.request()).body.questions[0];assert.equal(persisted.choice,'1');assert.deepEqual(persisted.counts,[0,1]);
   assert.equal((await h.request(answer)).body.duplicate,true);
+  assert.equal(h.app.db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
+});
+
+test('an interrupted signed answer and a skipped insert cannot consume the first answer',{timeout:15000},async t=>{
+  const h=await fixture(t);await h.start();await h.request();
+  const other={id:questions[1].id,revision:questions[1].revision,choice:0};
+  await abortPartial(h.port,JSON.stringify({...answer,choice:0}).slice(0,-1),h.cookie);
+  h.app.db.exec("CREATE TRIGGER ignore_selected_answer BEFORE INSERT ON majority_answers WHEN NEW.choice=1 BEGIN SELECT RAISE(IGNORE); END;");
+  assert.equal((await h.request(answer)).status,500);
+  assert.equal((await h.request(other)).status,200);
+  const before=(await h.request()).body.questions;
+  assert.equal(before[0].choice,null);assert.deepEqual(before[0].counts,[0,0]);
+  assert.equal(before[1].choice,'0');assert.deepEqual(before[1].counts,[1,0]);
+  h.app.db.exec('DROP TRIGGER ignore_selected_answer');
+  await h.start();
+  assert.equal((await h.request(answer)).body.duplicate,false);
+  await abortPartial(h.port,JSON.stringify({...answer,choice:0}).slice(0,-1),h.cookie);
+  assert.equal((await h.request({...answer,choice:0})).status,409);
+  assert.equal((await h.request(answer)).body.duplicate,true);
+  await h.start();
+  const persisted=(await h.request()).body.questions;
+  assert.equal(persisted[0].choice,'1');assert.deepEqual(persisted[0].counts,[0,1]);
+  assert.equal(persisted[1].choice,'0');assert.deepEqual(persisted[1].counts,[1,0]);
+  assert.equal(h.app.db.prepare('SELECT COUNT(*) n FROM majority_answers').get().n,2);
   assert.equal(h.app.db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
 });
