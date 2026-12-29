@@ -6,7 +6,31 @@ export async function mount() {
   let selected=resolveQuestion(new URLSearchParams(location.search).get('q'),data.questions,data.legacyIds);
   let forecasts=readPredictions(storage.get(predictionKey));
   const hasLegacyForecast=data.legacyIds.some((_,index)=>storage.get(`prediction:${index}`)!==null);
-  const uncertain=new Set();
+  // Preserve the exact pending choice across reloads in this tab, not across browser sessions.
+  const uncertain=new Map();
+  const pendingKey=id=>`minute:majority-pending:${id}`;
+  function remember(q,choice){
+    const intent={revision:q.revision,choice};
+    uncertain.set(q.id,intent);
+    try{sessionStorage.setItem(pendingKey(q.id),JSON.stringify(intent));}catch{/* In-memory fallback. */}
+  }
+  function forget(id){
+    uncertain.delete(id);
+    try{sessionStorage.removeItem(pendingKey(id));}catch{/* In-memory state is still cleared. */}
+  }
+  for(const q of data.questions){
+    try{
+      const intent=JSON.parse(sessionStorage.getItem(pendingKey(q.id)));
+      if(intent?.revision===q.revision&&(intent.choice===0||intent.choice===1)&&q.choice===null)uncertain.set(q.id,intent);
+      else forget(q.id);
+    }catch{/* Storage is optional; the server remains authoritative. */}
+  }
+  function reconcile(){
+    for(const [id,intent] of uncertain){
+      const row=data.questions.find(q=>q.id===id);
+      if(!row||row.choice!==null||row.revision!==intent.revision)forget(id);
+    }
+  }
   let legacyNotice=hasLegacyForecast&&!storage.get('majority-legacy-notice-dismissed',false),busy=false;
 
   async function load(){
@@ -22,7 +46,7 @@ export async function mount() {
       action($('#restart'),()=>navigate(data.questions[0].id));return;
     }
     const answered=q.choice!==null,total=q.counts.reduce((a,b)=>a+b,0),shown=q.answerSnapshot??q,prediction=predictionFor(forecasts,q);
-    const recovery=uncertain.has(q.id)?'<div class="note" role="alert"><p>Your answer is unconfirmed. Check its status before making another choice.</p><button id="check-answer" class="secondary">Check answer</button></div>':'';
+    const recovery=uncertain.has(q.id)?'<div class="note" role="alert"><p>Your answer is unconfirmed. Check its status or retry only the same choice.</p><button id="check-answer" class="secondary">Check answer</button></div>':'';
     const notices=`${recovery}${legacyNotice?'<div class="note"><p>Old predictions remain on this device but cannot be linked to new IDs: their version cannot be verified. Make a new prediction.</p><button id="dismiss-legacy" class="text-button">Got it</button></div>':''}${data.unassignedLegacy?'<p class="note">Some old answers could not be matched reliably. They remain unchanged and have not been added to other questions.</p>':''}${q.answerSnapshot?'<p class="note">The wording changed. This is the question you answered; your vote is preserved.</p>':''}`;
     $('#app').innerHTML=`<div class="narrow">${notices}<div class="panel question-box" aria-busy="${busy}"><div class="row between"><span class="question-number">QUESTION ${String(index+1).padStart(2,'0')} / ${data.questions.length}</span><span class="pill">${total===0?'No answers yet.':`${total} answers`}</span></div><h2>${escape(shown.question)}</h2>${!answered?`<div class="stack"><p class="small muted">Predict the crowd’s choice, then give your own answer.</p><div class="row tabs">${shown.options.map((option,i)=>`<button class="prediction secondary" data-index="${i}" aria-pressed="${prediction===i}">${escape(option)}</button>`).join('')}</div><div class="divider"></div><p class="small muted">And your choice?</p><div class="choice-grid">${shown.options.map((option,i)=>`<button class="choice" data-index="${i}">${escape(option)}</button>`).join('')}</div></div>`:`<div class="stack"><p class="note">${q.counts[0]===q.counts[1]?'It is a tie for now.':Number(q.choice)===(q.counts[0]>q.counts[1]?0:1)?'You are with the majority.':'You have a mind of your own.'}${prediction!==null?` ${q.counts[0]===q.counts[1]?'':prediction===(q.counts[0]>q.counts[1]?0:1)?'Your prediction was right!':'The crowd surprised you.'}`:''}</p><div>${shown.options.map((option,i)=>`<div class="result-line"><div class="row"><span>${escape(option)} ${Number(q.choice)===i?'✓':''}</span><strong>${total?Math.round(q.counts[i]/total*100):0}%</strong></div><progress max="${Math.max(1,total)}" value="${q.counts[i]}" aria-label="${escape(option)}"></progress></div>`).join('')}</div><button class="secondary" id="share">Ask your friends ↗</button></div>`}<div class="row between question-footer"><button id="prev" class="text-button" ${index===0?'disabled':''}>← Previous</button><button id="next" class="text-button">${index===data.questions.length-1?'Back to the first':'Next'} →</button></div></div><p class="small muted section-gap">Real visitor answers only. Your vote is saved for this browser.</p></div>`;
     $$('.prediction').forEach(button=>action(button,()=>{
@@ -30,14 +54,20 @@ export async function mount() {
     }));
     $$('.choice').forEach(button=>action(button,async()=>{
       if(busy)return;
-      const choice=Number(button.dataset.index);busy=true;render();
+      const choice=Number(button.dataset.index),pending=uncertain.get(q.id);
+      if(pending&&pending.choice!==choice)return;
+      remember(q,choice);busy=true;render();
       try{
         await api('/api/majority',{id:q.id,revision:q.revision,choice});
-        data=await load();uncertain.clear();
+        data=await load();reconcile();
       }catch(error){
-        // A missing response is not proof of failure. Read the committed state; never submit another vote automatically.
-        try{data=await load();uncertain.clear();}catch{uncertain.add(q.id);throw new Error('Your answer is unconfirmed. Check your connection, refresh the page, then retry the same choice.');}
-        if(data.questions.find(row=>row.id===q.id)?.choice!==String(choice))throw error;
+        // An empty read is not proof that an interrupted POST cannot still commit.
+        try{data=await load();reconcile();}catch{throw new Error('Your answer is unconfirmed. Check your connection, refresh the page, then retry the same choice.');}
+        const row=data.questions.find(row=>row.id===q.id);
+        if(row?.choice!==String(choice)){
+          if(!pending&&[400,404,409].includes(error.status))forget(q.id);
+          throw error;
+        }
       }finally{busy=false;render();}
     }));
     action($('#prev'),()=>navigate(data.questions[index-1].id));
@@ -46,9 +76,16 @@ export async function mount() {
     if($('#dismiss-legacy'))action($('#dismiss-legacy'),()=>{legacyNotice=false;storage.set('majority-legacy-notice-dismissed',true);render();});
     if($('#check-answer'))action($('#check-answer'),async()=>{
       busy=true;render();
-      try{data=await load();uncertain.clear();}finally{busy=false;render();}
+      try{data=await load();reconcile();}finally{busy=false;render();}
     });
-    if(uncertain.has(q.id))$$('.choice,.prediction').forEach(button=>button.disabled=true);
+    const pending=uncertain.get(q.id);
+    if(pending){
+      $('.choice,.prediction').forEach(button=>{
+        if(button.classList.contains('prediction')||Number(button.dataset.index)!==pending.choice){
+          button.disabled=true;button.dataset.lock='true';
+        }
+      });
+    }
     if(busy)$$('button',$('#app')).forEach(button=>button.disabled=true);
   }
   render();

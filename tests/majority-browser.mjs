@@ -80,3 +80,39 @@ test('impossible answered zero tally does not render invented results', {timeout
   await assertEmpty(page,'No answers yet.');
   await context.close();
 });
+
+test('unconfirmed answer stays locked to the same choice after an empty read and reload', {timeout:30000},async t=>{
+  const {app,browser,url}=await fixture(t);
+  const context=await browser.newContext({locale:'en-US',viewport:{width:320,height:800}});
+  const page=await context.newPage();
+  const posts=[];
+  let interrupt=true;
+  await page.route('**/api/majority',async route=>{
+    if(route.request().method()==='POST'){
+      posts.push(route.request().postDataJSON());
+      if(interrupt){interrupt=false;await route.abort('timedout');return;}
+    }
+    await route.continue();
+  });
+  await page.goto(url);await assertEmpty(page,'No answers yet.');
+  await page.locator('.choice[data-index="1"]').click();
+  await page.locator('#check-answer').waitFor();
+  assert.equal(await page.locator('.choice[data-index="0"]').isDisabled(),true);
+  assert.equal(await page.locator('.choice[data-index="1"]').isEnabled(),true);
+  assert.equal(posts.length,1);
+  assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM majority_answers').get().n,0);
+  await page.locator('#check-answer').click();
+  await page.locator('.choice[data-index="1"]:enabled').waitFor();
+  assert.equal(await page.locator('.choice[data-index="0"]').isDisabled(),true);
+  assert.equal(posts.length,1);
+  await page.reload();
+  await page.locator('#check-answer').waitFor();
+  assert.equal(await page.locator('.choice[data-index="0"]').isDisabled(),true);
+  await page.locator('.choice[data-index="1"]').click();
+  await page.locator('.result-line').first().waitFor();
+  assert.deepEqual(posts,[posts[0],posts[0]]);
+  assert.equal(await page.locator('#check-answer').count(),0);
+  assert.deepEqual(await page.locator('.result-line strong').allTextContents(),['0%','100%']);
+  assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM majority_answers').get().n,1);
+  await context.close();
+});
