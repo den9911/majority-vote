@@ -97,6 +97,7 @@ test('unconfirmed answer stays locked to the same choice after an empty read and
   await page.goto(url);await assertEmpty(page,'No answers yet.');
   await page.locator('.choice[data-index="1"]').click();
   await page.locator('#check-answer').waitFor();
+  await page.locator('.choice[data-index="1"]:enabled').waitFor();
   assert.equal(await page.locator('.choice[data-index="0"]').isDisabled(),true);
   assert.equal(await page.locator('.choice[data-index="1"]').isEnabled(),true);
   assert.equal(posts.length,1);
