@@ -80,7 +80,7 @@ export async function mount() {
     });
     const pending=uncertain.get(q.id);
     if(pending){
-      $('.choice,.prediction').forEach(button=>{
+      $$('.choice,.prediction').forEach(button=>{
         if(button.classList.contains('prediction')||Number(button.dataset.index)!==pending.choice){
           button.disabled=true;button.dataset.lock='true';
         }
