@@ -117,3 +117,40 @@ test('unconfirmed answer stays locked to the same choice after an empty read and
   assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM majority_answers').get().n,1);
   await context.close();
 });
+
+test('lost acknowledgement after commit keeps the exact choice until a successful status check', {timeout:30000},async t=>{
+  const {app,browser,url}=await fixture(t);
+  const context=await browser.newContext({locale:'en-US',viewport:{width:320,height:800}});
+  const page=await context.newPage();
+  const posts=[];
+  let rejectReads=false;
+  await page.route('**/api/majority',async route=>{
+    if(route.request().method()==='POST'){
+      posts.push(route.request().postDataJSON());
+      const response=await route.fetch();
+      assert.equal(response.ok(),true);
+      rejectReads=true;
+      await route.abort('timedout');return;
+    }
+    if(rejectReads){await route.abort('timedout');return;}
+    await route.continue();
+  });
+  await page.goto(url);await assertEmpty(page,'No answers yet.');
+  const choice=page.locator('.choice[data-index="1"]');
+  const label=await choice.textContent();
+  await choice.focus();await choice.press('Enter');
+  await page.locator('.choice[data-index="1"]:enabled').waitFor();
+  assert.equal(await page.locator('#pending-choice').textContent(),label);
+  assert.equal(await choice.getAttribute('aria-describedby'),'pending-choice-message pending-choice');
+  assert.equal(await choice.evaluate(el=>document.activeElement===el),true);
+  assert.equal(await page.locator('.choice[data-index="0"]').isDisabled(),true);
+  assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM majority_answers').get().n,1);
+  rejectReads=false;
+  await page.locator('#check-answer').click();
+  await page.locator('.result-line').first().waitFor();
+  assert.equal(posts.length,1);
+  assert.equal(await page.locator('#pending-choice').count(),0);
+  assert.deepEqual(await page.locator('.result-line strong').allTextContents(),['0%','100%']);
+  assert.equal(app.db.prepare('SELECT COUNT(*) AS n FROM majority_answers').get().n,1);
+  await context.close();
+});
